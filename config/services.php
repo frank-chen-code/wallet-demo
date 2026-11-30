@@ -35,4 +35,8 @@ return [
         ],
     ],
 
+    'mock_vendor' => [
+        'base_url' => env('MOCK_VENDOR_URL', 'http://127.0.0.1:8001/api/mock-vendor'),
+        'timeout' => env('MOCK_VENDOR_TIMEOUT', 3),
+    ],
 ];

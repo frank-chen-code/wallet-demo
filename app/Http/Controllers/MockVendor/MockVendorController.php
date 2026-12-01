@@ -31,7 +31,8 @@ class MockVendorController extends Controller
         ]);
 
         $transferNo = $validated['transfer_no'];
-        $amount     = number_format((float)$validated['amount'], 2, '.', '');
+
+        $amount = number_format((float)$validated['amount'], 2, '.', '');
 
         $existing = Cache::get($this->transferKey($transferNo));
         if ($existing !== null) {
@@ -44,6 +45,7 @@ class MockVendorController extends Controller
 
         if ($amount === '666.00') {
             sleep(5);
+
             return $this->reply(self::CODE_REJECTED, 'Rejected by Vendor');
         }
 

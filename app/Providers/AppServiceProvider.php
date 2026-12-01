@@ -2,6 +2,8 @@
 
 namespace App\Providers;
 
+use App\Vendors\MockVendorAdapter;
+use App\Vendors\VendorAdapter;
 use Illuminate\Support\ServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
@@ -11,7 +13,7 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        //
+        $this->app->bind(VendorAdapter::class, MockVendorAdapter::class);
     }
 
     /**

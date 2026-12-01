@@ -4,9 +4,9 @@ namespace App\Vendors;
 
 use App\Enums\TransferDirection;
 use App\Enums\TransferOutcome;
-use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 
 class MockVendorAdapter implements VendorAdapter
 {
@@ -18,7 +18,6 @@ class MockVendorAdapter implements VendorAdapter
      * @param string $transferNo
      * @param string $amount
      * @return VendorResult
-     * @throws \Exception
      */
     public function transferIn(string $username, string $transferNo, string $amount): VendorResult
     {
@@ -30,7 +29,6 @@ class MockVendorAdapter implements VendorAdapter
      * @param string $transferNo
      * @param string $amount
      * @return VendorResult
-     * @throws \Exception
      */
     public function transferOut(string $username, string $transferNo, string $amount): VendorResult
     {
@@ -40,7 +38,6 @@ class MockVendorAdapter implements VendorAdapter
     /**
      * @param string $transferNo
      * @return VendorResult
-     * @throws \Exception
      */
     public function checkTransfer(string $transferNo): VendorResult
     {
@@ -60,7 +57,7 @@ class MockVendorAdapter implements VendorAdapter
             }
         }
 
-        return new  VendorResult(TransferOutcome::Unknown, '查單結果未明' . $response->body());
+        return new VendorResult(TransferOutcome::Unknown, '查單結果未明' . $response->body());
     }
 
     /**
@@ -69,7 +66,6 @@ class MockVendorAdapter implements VendorAdapter
      * @param string $transferNo
      * @param string $amount
      * @return VendorResult
-     * @throws \Exception
      */
     private function transfer(TransferDirection $direction, string $username, string $transferNo, string $amount): VendorResult
     {
@@ -94,11 +90,13 @@ class MockVendorAdapter implements VendorAdapter
     }
 
     /**
+     *   發送請求；任何原因拿不到正常回應（連線失敗、逾時、非 2xx、其他例外）都回傳 null，
+     *   交給呼叫端判為 Unknown。轉接層不讓例外往外拋，避免上層扣款後流程中斷、單據卡在 pending。
+     *
      * @param string $httpMethod
      * @param string $route
      * @param array $params
      * @return Response|null
-     * @throws \Exception
      */
     private function sendRequest(string $httpMethod, string $route, array $params = []): ?Response
     {
@@ -107,17 +105,19 @@ class MockVendorAdapter implements VendorAdapter
                 ->timeout((int)config('services.mock_vendor.timeout'))
                 ->acceptJson()
                 ->send($httpMethod, $route, $httpMethod === 'GET' ? [] : ['json' => $params]);
-        } catch (ConnectionException) {
+        } catch (\Exception $e) {
+            Log::warning('MockVendor 請求失敗', [
+                'method'    => $httpMethod,
+                'route'     => $route,
+                'exception' => $e->getMessage(),
+            ]);
+
             return null;
         }
 
         return $response->successful() ? $response : null;
     }
 
-    /**
-     * @param array $body
-     * @return bool
-     */
     private function checkResponseSuccess(array $body): bool
     {
         return ($body['code'] ?? null) === self::CODE_OK;

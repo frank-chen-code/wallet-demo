@@ -11,8 +11,11 @@ use App\Models\Transfer;
 use App\Vendors\VendorAdapter;
 use App\Vendors\VendorResult;
 use Brick\Math\BigDecimal;
+use Brick\Math\Exception\MathException;
 use Illuminate\Support\Facades\DB;
 use Throwable;
+use App\Exceptions\TransferConflictException;
+use Illuminate\Database\UniqueConstraintViolationException;
 
 /**
  * 轉帳流程：負責我方錢包的扣款、退款與入帳，並依廠商結果更新轉帳狀態。
@@ -27,6 +30,10 @@ class TransferService
     /**
      * 轉入遊戲商：先扣我方錢包，再通知廠商；廠商確定失敗才退回。
      *
+     * @param Player $player
+     * @param string $transferNo
+     * @param string $amount
+     * @return Transfer
      * @throws Throwable
      */
     public function transferIn(Player $player, string $transferNo, string $amount): Transfer
@@ -58,6 +65,10 @@ class TransferService
     }
 
     /**
+     * @param Player $player
+     * @param string $transferNo
+     * @param string $amount
+     * @return Transfer
      * @throws Throwable
      */
     public function transferOut(Player $player, string $transferNo, string $amount): Transfer
@@ -85,6 +96,9 @@ class TransferService
     /**
      * 依廠商結果更新轉帳；第 4 階段的查單排程也會呼叫這個方法。
      *
+     * @param Transfer $transfer
+     * @param VendorResult $result
+     * @return Transfer
      * @throws Throwable
      */
     public function applyResult(Transfer $transfer, VendorResult $result): Transfer
@@ -99,6 +113,8 @@ class TransferService
     }
 
     /**
+     * @param Transfer $transfer
+     * @return void
      * @throws Throwable
      */
     private function complete(Transfer $transfer): void
@@ -116,6 +132,9 @@ class TransferService
     }
 
     /**
+     * @param Transfer $transfer
+     * @param string|null $message
+     * @return void
      * @throws Throwable
      */
     private function fail(Transfer $transfer, ?string $message): void
@@ -132,6 +151,11 @@ class TransferService
         });
     }
 
+    /**
+     * @param Transfer $transfer
+     * @param string|null $message
+     * @return void
+     */
     private function markProcessing(Transfer $transfer, ?string $message): void
     {
         Transfer::query()
@@ -146,6 +170,11 @@ class TransferService
 
     /**
      * 把未結案的轉帳改成最終狀態。回傳 false 代表已經被結案過，呼叫端不可以再動錢。
+     *
+     * @param Transfer $transfer
+     * @param TransferStatus $status
+     * @param string|null $message
+     * @return bool
      */
     private function close(Transfer $transfer, TransferStatus $status, ?string $message = null): bool
     {
@@ -157,5 +186,57 @@ class TransferService
                 'last_error' => $message,
                 'next_check_at' => null,
             ]) === 1;
+    }
+
+    /**
+     * API 的進入點：同一個單號只會執行一次，重送時回傳第一次的結果；單號相同但內容不同則拒絕。
+     *
+     * @param Player $player
+     * @param string $transferNo
+     * @param string $amount
+     * @param TransferDirection $direction
+     * @return Transfer
+     * @throws Throwable
+     * @throws TransferConflictException
+     */
+    public function submit(Player $player, string $transferNo, string $amount, TransferDirection $direction): Transfer
+    {
+        $existing = Transfer::query()->where('transfer_no', $transferNo)->first();
+        if ($existing !== null) {
+            return $this->ensureSameRequest($existing, $player, $amount, $direction);
+        }
+
+        try {
+            return $direction === TransferDirection::In
+                ? $this->transferIn($player, $transferNo, $amount)
+                : $this->transferOut($player, $transferNo, $amount);
+        } catch (UniqueConstraintViolationException) {
+            // 兩個相同單號的請求同時進來：查詢時都還沒有紀錄，後寫入的那個會被 unique 約束擋下
+            $existing = Transfer::query()->where('transfer_no', $transferNo)->firstOrFail();
+
+            return $this->ensureSameRequest($existing, $player, $amount, $direction);
+        }
+    }
+
+    /**
+     * @param Transfer $existing
+     * @param Player $player
+     * @param string $amount
+     * @param TransferDirection $direction
+     * @return Transfer
+     * @throws TransferConflictException
+     * @throws MathException
+     */
+    private function ensureSameRequest(Transfer $existing, Player $player, string $amount, TransferDirection $direction): Transfer
+    {
+        $isSameRequest = $existing->player_id === $player->id
+            && $existing->direction === $direction
+            && BigDecimal::of($existing->amount)->isEqualTo($amount);
+
+        if (! $isSameRequest) {
+            throw new TransferConflictException;
+        }
+
+        return $existing;
     }
 }

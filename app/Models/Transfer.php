@@ -21,6 +21,15 @@ class Transfer extends Model
         'last_error',
     ];
 
+    /**
+     * 與資料表預設值一致，讓剛建立、尚未重新讀取的 Model 也有正確的初始值。
+     *
+     * @var array<string, mixed>
+     */
+    protected $attributes = [
+        'check_attempts' => 0,
+    ];
+
     protected function casts(): array
     {
         return [

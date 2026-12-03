@@ -13,6 +13,7 @@ use App\Vendors\VendorResult;
 use Brick\Math\BigDecimal;
 use Brick\Math\Exception\MathException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 use App\Exceptions\TransferConflictException;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -22,10 +23,15 @@ use Illuminate\Database\UniqueConstraintViolationException;
  */
 class TransferService
 {
-    /** 結果未明時，第一次查單前等待的秒數 */
-    private const FIRST_CHECK_DELAY_SECONDS = 30;
+    /** 查單上限：超過就停止自動查單，交給人工確認 */
+    private const MAX_CHECK_ATTEMPTS = 5;
 
-    public function __construct(private readonly VendorAdapter $vendor) {}
+    /** 每次查單前要等待的秒數，依已查次數遞增（退避） */
+    private const RETRY_DELAYS_SECONDS = [30, 60, 120, 300, 600];
+
+    public function __construct(private readonly VendorAdapter $vendor)
+    {
+    }
 
     /**
      * 轉入遊戲商：先扣我方錢包，再通知廠商；廠商確定失敗才退回。
@@ -50,10 +56,10 @@ class TransferService
 
             return $lockedPlayer->transfers()->create([
                 'transfer_no' => $transferNo,
-                'vendor' => 'mock',
-                'direction' => TransferDirection::In,
-                'amount' => $amount,
-                'status' => TransferStatus::Pending,
+                'vendor'      => 'mock',
+                'direction'   => TransferDirection::In,
+                'amount'      => $amount,
+                'status'      => TransferStatus::Pending,
             ]);
         });
 
@@ -82,10 +88,10 @@ class TransferService
         // 需要的是以 (vendor, player) 為範圍的 Cache::lock，不是鎖 players 這一列。
         $transfer = $player->transfers()->create([
             'transfer_no' => $transferNo,
-            'vendor' => 'mock',
-            'direction' => TransferDirection::Out,
-            'amount' => $amount,
-            'status' => TransferStatus::Pending,
+            'vendor'      => 'mock',
+            'direction'   => TransferDirection::Out,
+            'amount'      => $amount,
+            'status'      => TransferStatus::Pending,
         ]);
 
         $result = $this->vendor->transferOut($player->username, $transferNo, $amount);
@@ -94,7 +100,7 @@ class TransferService
     }
 
     /**
-     * 依廠商結果更新轉帳；第 4 階段的查單排程也會呼叫這個方法。
+     * 依廠商結果更新轉帳。
      *
      * @param Transfer $transfer
      * @param VendorResult $result
@@ -120,7 +126,7 @@ class TransferService
     private function complete(Transfer $transfer): void
     {
         DB::transaction(function () use ($transfer): void {
-            if (! $this->close($transfer, TransferStatus::Success)) {
+            if (!$this->close($transfer, TransferStatus::Success)) {
                 return;
             }
 
@@ -140,7 +146,7 @@ class TransferService
     private function fail(Transfer $transfer, ?string $message): void
     {
         DB::transaction(function () use ($transfer, $message): void {
-            if (! $this->close($transfer, TransferStatus::Failed, $message)) {
+            if (!$this->close($transfer, TransferStatus::Failed, $message)) {
                 return;
             }
 
@@ -158,13 +164,25 @@ class TransferService
      */
     private function markProcessing(Transfer $transfer, ?string $message): void
     {
+        $reachedLimit = $transfer->check_attempts >= self::MAX_CHECK_ATTEMPTS;
+
+        if ($reachedLimit) {
+            Log::warning('轉帳已達重查上限，需人工確認', [
+                'transfer_no'    => $transfer->transfer_no,
+                'check_attempts' => $transfer->check_attempts,
+                'last_error'     => $message,
+            ]);
+        }
+
         Transfer::query()
             ->whereKey($transfer->id)
             ->whereIn('status', [TransferStatus::Pending, TransferStatus::Processing])
             ->update([
-                'status' => TransferStatus::Processing,
-                'last_error' => $message,
-                'next_check_at' => now()->addSeconds(self::FIRST_CHECK_DELAY_SECONDS),
+                'status'        => TransferStatus::Processing,
+                'last_error'    => $reachedLimit ? "已達重查上限，需人工確認。最後結果：{$message}" : $message,
+                'next_check_at' => $reachedLimit
+                    ? null
+                    : now()->addSeconds(self::RETRY_DELAYS_SECONDS[$transfer->check_attempts]),
             ]);
     }
 
@@ -179,13 +197,13 @@ class TransferService
     private function close(Transfer $transfer, TransferStatus $status, ?string $message = null): bool
     {
         return Transfer::query()
-            ->whereKey($transfer->id)
-            ->whereIn('status', [TransferStatus::Pending, TransferStatus::Processing])
-            ->update([
-                'status' => $status,
-                'last_error' => $message,
-                'next_check_at' => null,
-            ]) === 1;
+                ->whereKey($transfer->id)
+                ->whereIn('status', [TransferStatus::Pending, TransferStatus::Processing])
+                ->update([
+                    'status'        => $status,
+                    'last_error'    => $message,
+                    'next_check_at' => null,
+                ]) === 1;
     }
 
     /**
@@ -233,10 +251,26 @@ class TransferService
             && $existing->direction === $direction
             && BigDecimal::of($existing->amount)->isEqualTo($amount);
 
-        if (! $isSameRequest) {
+        if (!$isSameRequest) {
             throw new TransferConflictException;
         }
 
         return $existing;
+    }
+
+    /**
+     * 查單排程的進入點：向廠商查詢結果，再依結果結案或排定下次查單。
+     *
+     * @param Transfer $transfer
+     * @return Transfer
+     * @throws Throwable
+     */
+    public function recheck(Transfer $transfer): Transfer
+    {
+        $result = $this->vendor->checkTransfer($transfer->transfer_no);
+
+        $transfer->increment('check_attempts');
+
+        return $this->applyResult($transfer, $result);
     }
 }
